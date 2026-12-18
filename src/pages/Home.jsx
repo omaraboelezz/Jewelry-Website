@@ -6,10 +6,51 @@ import ProductCarousel from '../components/ProductCarousel/ProductCarousel';
 import ProductGrid from '../components/ProductGrid/ProductGrid';
 import SectionProducts from '../components/SectionProducts/SectionProducts';
 import Footer from '../components/Footer/Footer';
-import { fetchProducts } from '../utils/api';
 import ScrollReveal from '../components/ScrollReveal/ScrollReveal';
 import HomeSkeleton from '../components/SkeletonLoading/HomeSkeleton';
 import './Home.css';
+
+// ✅ الباك اند على PythonAnywhere (free tier) بينام لما مفيش زيارات لفترة،
+// وأول طلب بعد النوم ممكن ياخد من كام ثانية لحد نص دقيقة لحد ما يصحى.
+// فبدل ما نستسلم بعد 4 ثواني، بنستنى كل محاولة 20 ثانية وبنعيد المحاولة 3 مرات.
+const API_ATTEMPT_TIMEOUT_MS = 20000;
+const API_MAX_ATTEMPTS = 3;
+const API_RETRY_DELAY_MS = 1500;
+
+const API_BASE_URL = 'https://OmarElsayed49.pythonanywhere.com/api';
+const PRODUCTS_API_URL = `${API_BASE_URL}/products/`;
+const SECTION_API_URL = `${API_BASE_URL}/sections/`;
+
+const fetchJson = async (url) => {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), API_ATTEMPT_TIMEOUT_MS);
+  try {
+    const res = await fetch(url, { signal: controller.signal });
+    if (!res.ok) {
+      const error = new Error(`HTTP ${res.status}`);
+      // 4xx مش هيتصلح بإعادة المحاولة، 5xx ممكن
+      error.retryable = res.status >= 500;
+      throw error;
+    }
+    return await res.json();
+  } finally {
+    clearTimeout(timer);
+  }
+};
+
+const fetchJsonWithRetry = async (url) => {
+  let lastError;
+  for (let attempt = 1; attempt <= API_MAX_ATTEMPTS; attempt += 1) {
+    try {
+      return await fetchJson(url);
+    } catch (err) {
+      lastError = err;
+      if (err?.retryable === false || attempt === API_MAX_ATTEMPTS) break;
+      await new Promise((resolve) => setTimeout(resolve, API_RETRY_DELAY_MS * attempt));
+    }
+  }
+  throw lastError;
+};
 
 const ProductModal = lazy(() => import('../components/ProductModal/ProductModal'));
 const WishlistModal = lazy(() => import('../components/WishlistModal/WishlistModal'));
@@ -28,11 +69,10 @@ const Home = ({ language, onLanguageChange, navigate }) => {
   const [isCartOpen, setIsCartOpen] = useState(false);
   const [activeFilter, setActiveFilter] = useState(null);
   const [error, setError] = useState(null);
+  const [slowLoading, setSlowLoading] = useState(false);
   const [showSplash, setShowSplash] = useState(true);
 
 
-
-  const SECTION_API_URL = 'https://OmarElsayed49.pythonanywhere.com/api/sections/';
 
 
   const handleLogout = () => {
@@ -56,34 +96,47 @@ const Home = ({ language, onLanguageChange, navigate }) => {
   }, []);
 
   useEffect(() => {
+    let cancelled = false;
+    let slowTimer;
+
     const loadData = async () => {
       setLoading(true);
       setError(null);
+      setSlowLoading(false);
+      // لو التحميل طوّل (السيرفر بيصحى)، نظهر رسالة تطمين بدل ما الشاشة تبان واقفة
+      slowTimer = setTimeout(() => setSlowLoading(true), 4000);
+
       try {
-        const fetchPromise = Promise.all([
-          fetchProducts(),
-          fetch(SECTION_API_URL).then(res => res.json())
+        const [fetchedProducts, sectionsData] = await Promise.all([
+          fetchJsonWithRetry(PRODUCTS_API_URL),
+          fetchJsonWithRetry(SECTION_API_URL),
         ]);
 
-        const timeoutPromise = new Promise((_, reject) => {
-          setTimeout(() => reject(new Error("Timeout")), 4000);
-        });
+        if (cancelled) return;
 
-        // Use Promise.race to abort waiting if it takes more than 4 seconds
-        const [fetchedProducts, sectionsData] = await Promise.race([fetchPromise, timeoutPromise]);
-
-        setProducts(fetchedProducts || []);
+        setProducts(Array.isArray(fetchedProducts) ? fetchedProducts : []);
         if (Array.isArray(sectionsData)) {
           setSections(sectionsData);
         }
       } catch (err) {
-        setError(err.message === "Timeout" ? "Connection timeout. Please try again." : "Failed to load data. Please refresh.");
+        if (cancelled) return;
+        // الإيرور مبقاش بيظهر غير بعد ما المحاولات كلها تفشل
+        setError(err?.name === 'AbortError' ? 'timeout' : 'failed');
       } finally {
-        setLoading(false);
+        clearTimeout(slowTimer);
+        if (!cancelled) {
+          setLoading(false);
+          setSlowLoading(false);
+        }
       }
     };
 
     loadData();
+
+    return () => {
+      cancelled = true;
+      clearTimeout(slowTimer);
+    };
   }, []);
 
   // ✅ فتح المنتج من الـ URL تلقائياً لما الـ products تتحمل
@@ -188,6 +241,14 @@ const Home = ({ language, onLanguageChange, navigate }) => {
 
   const featuredProducts = getFeaturedProducts();
 
+  const errorText = error === 'timeout'
+    ? (language === 'ar'
+        ? 'السيرفر مش رادّ دلوقتي. استنى لحظة وحدّث الصفحة.'
+        : 'The server is not responding right now. Please wait a moment and refresh.')
+    : (language === 'ar'
+        ? 'تعذّر تحميل المنتجات. حدّث الصفحة وجرّب تاني.'
+        : 'Failed to load data. Please refresh.');
+
   return (
     <div className="home">
       <Header
@@ -215,10 +276,43 @@ const Home = ({ language, onLanguageChange, navigate }) => {
       )}
 
       {loading ? (
-        <HomeSkeleton />
+        <>
+          <HomeSkeleton />
+          {slowLoading && (
+            <div
+              style={{
+                position: 'fixed',
+                bottom: '24px',
+                left: 0,
+                right: 0,
+                textAlign: 'center',
+                zIndex: 9998,
+                padding: '0 20px',
+                pointerEvents: 'none',
+              }}
+            >
+              <span
+                style={{
+                  display: 'inline-block',
+                  background: 'rgba(255, 255, 255, 0.95)',
+                  border: '1px solid #ececec',
+                  borderRadius: '999px',
+                  padding: '8px 18px',
+                  color: '#6b6b6b',
+                  fontSize: '0.95rem',
+                  boxShadow: '0 2px 10px rgba(0, 0, 0, 0.06)',
+                }}
+              >
+                {language === 'ar'
+                  ? 'بيحمّل… أول زيارة بعد فترة سكون بتاخد لحظة لحد ما السيرفر يصحى.'
+                  : 'Loading… the first visit after a quiet spell takes a moment while the server wakes up.'}
+              </span>
+            </div>
+          )}
+        </>
       ) : error ? (
         <div style={{ textAlign: 'center', padding: '100px 20px', minHeight: '60vh', display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center' }}>
-          <p style={{ color: '#666', marginBottom: '20px', fontSize: '1.2rem' }}>{error}</p>
+          <p style={{ color: '#666', marginBottom: '20px', fontSize: '1.2rem' }}>{errorText}</p>
           <button onClick={() => window.location.reload()} style={{ padding: '12px 24px', background: '#d4af37', color: '#fff', border: 'none', borderRadius: '4px', cursor: 'pointer', fontWeight: 'bold' }}>
             {language === 'ar' ? 'إعادة المحاولة' : 'Retry'}
           </button>
